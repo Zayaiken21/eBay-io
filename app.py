@@ -35,6 +35,7 @@ from pages_ui.settings_page import render_settings, process_ebay_oauth_callback_
 from pages_ui.ai_blogger import render_ai_blogger
 from pages_ui.orders import render_orders
 from pages_ui.catalog_pro import render_catalog_pro
+from pages_ui.photo_studio_page import render_photo_studio
 
 
 st.set_page_config(
@@ -67,6 +68,7 @@ PAGES = {
     "AiBlogger": render_ai_blogger,
     "Orders": render_orders,
     "Catalog-Pro": render_catalog_pro,
+    "Photo Studio": render_photo_studio,
 }
 
 # Runs on every script execution, in both branches: signed in it refreshes the

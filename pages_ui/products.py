@@ -249,7 +249,7 @@ def _hero(total_drafts: int):
 # Bump on every deploy. Rendered in the account banner so a stale process is
 # immediately visible: if the badge below does not match the latest commit,
 # the running app is not the code in the repo.
-APP_BUILD = "r36 · 2026-12-13"
+APP_BUILD = "r37 · 2026-12-13"
 
 
 def _account_banner():
