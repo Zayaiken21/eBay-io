@@ -620,6 +620,70 @@ def _get_existing_offer(api_base: str, token: str, sku: str, marketplace_id: str
     return ""
 
 
+def _media_base(env: str) -> str:
+    """eBay Media API host. Production and sandbox use different hosts."""
+    return ("https://apim.sandbox.ebay.com/commerce/media/v1_beta"
+            if str(env or "").lower().startswith("sandbox")
+            else "https://apim.ebay.com/commerce/media/v1_beta")
+
+
+def _upload_local_photo(ref: str, access_token: str, env: str, marketplace: str) -> str:
+    """
+    Send a processed photo to eBay Picture Services and return its eBay URL.
+
+    Supplier URLs are used as they are. Local photos have no public address,
+    so eBay has to host them: POST create_image_from_file, multipart field
+    "image", 201 Created, with the imageUrl in the response.
+
+    Not yet exercised against a live account from this environment. The
+    scope is the token's existing sell scope; if eBay answers 403 on this
+    call, the fix is to add the Media scope to the authorisation request.
+    """
+    import requests
+
+    from core import image_store
+
+    data = image_store.read_bytes(ref)
+    if data is None:
+        raise RuntimeError("the processed photo is missing from this app's storage — re-process it")
+
+    resp = requests.post(
+        f"{_media_base(env)}/image/create_image_from_file",
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "X-EBAY-C-MARKETPLACE-ID": marketplace,
+        },
+        files={"image": ("photo.jpg", data, "image/jpeg")},
+        timeout=60,
+    )
+    if resp.status_code not in (200, 201):
+        raise RuntimeError(
+            f"eBay rejected a photo upload ({resp.status_code}): {_safe_text(resp)[:300]}"
+        )
+    try:
+        url = str((resp.json() or {}).get("imageUrl") or "")
+    except ValueError:
+        url = ""
+    if not url.startswith("https://"):
+        raise RuntimeError("eBay accepted the photo but returned no image URL")
+    return url
+
+
+def _publishable_images(product: dict, access_token: str, env: str, marketplace: str) -> list[str]:
+    """Supplier URLs as-is; processed photos uploaded to eBay first. Max 12."""
+    from core import image_store
+
+    out: list[str] = []
+    for ref in (product.get("images") or []):
+        if image_store.is_remote(ref):
+            out.append(ref)
+        elif image_store.is_local(ref):
+            out.append(_upload_local_photo(ref, access_token, env, marketplace))
+        if len(out) >= 12:
+            break
+    return out
+
+
 def upload_to_ebay(product: dict) -> dict:
     try:
         _, access_token, _, env, api_base, trading_url, marketplace = _api_context()
@@ -643,7 +707,10 @@ def upload_to_ebay(product: dict) -> dict:
         merchant_location_key = _resolve_location_key(product, api_base, access_token, marketplace)
     except Exception as e:
         return _err(f"Could not resolve/create eBay inventory location: {e}", environment=env)
-    images = [u for u in (product.get("images") or []) if isinstance(u, str) and u.startswith("http")][:12]
+    try:
+        images = _publishable_images(product, access_token, env, marketplace)
+    except Exception as e:
+        return _err(f"Photo upload to eBay failed: {e}", environment=env)
     aspects, added_aspects = _ensure_required_aspects(
         product, _build_aspects(product), api_base, access_token, marketplace, category_id
     )

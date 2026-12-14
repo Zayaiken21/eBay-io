@@ -25,7 +25,11 @@ def generate_ebay_html(product: dict) -> str:
     description = product.get("description", "")
     features = product.get("features", [])
     specifications = product.get("specifications", {})
-    images = product.get("images", [])
+    # Processed photos are held locally and have no public URL, so the HTML
+    # preview gets a data URI for them. Supplier URLs pass through unchanged.
+    from core.image_store import display_src
+    images = [display_src(u) or "" for u in product.get("images", [])]
+    images = [u for u in images if u]
     brand = product.get("brand", "")
     condition = product.get("condition", "New")
     weight = product.get("weight", "")

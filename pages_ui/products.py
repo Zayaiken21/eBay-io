@@ -22,6 +22,8 @@ import streamlit.components.v1 as components
 from ui.scraper         import fetch_product_page, parse_product_html
 from ui.ai_rewriter     import rewrite_title, rewrite_description, generate_tags, auto_seo_optimize
 from ui import listing_audit
+from ui import photo_studio as studio
+from core import image_store
 from ui.ebay_formatter  import generate_ebay_html, generate_ebay_export
 from ui.ebay_uploader   import upload_to_ebay, get_seller_policies, get_account_info, suggest_categories
 from ui.ebay_listings   import fetch_my_listings, fetch_inventory_item, delete_ebay_listing
@@ -247,7 +249,7 @@ def _hero(total_drafts: int):
 # Bump on every deploy. Rendered in the account banner so a stale process is
 # immediately visible: if the badge below does not match the latest commit,
 # the running app is not the code in the repo.
-APP_BUILD = "r35 · 2026-11-02"
+APP_BUILD = "r36 · 2026-12-13"
 
 
 def _account_banner():
@@ -1087,6 +1089,188 @@ def _sync_editor_widgets(p: dict = None) -> None:
     st.session_state["_editor_rev"] = _editor_rev() + 1
 
 
+# ── Photo studio ──────────────────────────────────────────────────────────────
+
+def _studio_source_bytes(p: dict, url: str) -> bytes:
+    """
+    The original bytes for a photo. A processed photo is re-cut from its
+    supplier original, not from its own output, so changing the background
+    never degrades the image through a second round of processing.
+    """
+    originals = p.get("image_originals") or {}
+    origin = originals.get(url)
+    if origin and image_store.is_remote(origin):
+        return studio.fetch_url(origin)
+    if image_store.is_remote(url):
+        return studio.fetch_url(url)
+    data = image_store.read_bytes(url)
+    if data is None:
+        raise studio.StudioError("This photo's file is missing. Add the original again.")
+    return data
+
+
+def _store_result(res: dict) -> str:
+    return image_store.save_jpeg(res["jpeg"], res["digest"])
+
+
+def _render_photo_studio(p: dict, did) -> None:
+    idx = st.session_state.get("_studio_target")
+    imgs = p.get("images", [])
+    if idx is None or idx >= len(imgs):
+        return
+    url = imgs[idx]
+
+    with st.container(border=True):
+        st.markdown(f"**🪄 Photo studio — image #{idx+1}**")
+        st.caption("Cuts the product out of its background, places it on a stock-style "
+                   "1600 px square, and brightens it without changing its colour.")
+
+        c_mode, c_shadow = st.columns([3, 2])
+        with c_mode:
+            mode = st.radio("Background", list(studio.MODES),
+                            format_func=lambda k: studio.MODES[k],
+                            horizontal=True, key="studio_mode")
+        with c_shadow:
+            shadow = st.checkbox("Soft shadow under product", value=True, key="studio_shadow")
+
+        go = st.button("Preview cutout", type="primary", use_container_width=True,
+                       key="studio_preview")
+        if go:
+            with st.spinner("Cutting out the product…"):
+                try:
+                    raw = _studio_source_bytes(p, url)
+                    res = studio.process(raw, mode=mode, shadow=shadow)
+                    st.session_state["_studio_result"] = {
+                        "idx": idx, "mode": mode, "shadow": shadow,
+                        "res": res, "source": url,
+                    }
+                except studio.StudioError as exc:
+                    st.session_state.pop("_studio_result", None)
+                    st.error(str(exc))
+                except Exception as exc:
+                    st.session_state.pop("_studio_result", None)
+                    st.error(f"The photo could not be processed ({exc.__class__.__name__}).")
+
+        result = st.session_state.get("_studio_result")
+        cols = st.columns(2)
+        with cols[0]:
+            st.caption("Original")
+            src = image_store.display_src(url)
+            if src:
+                st.image(src, use_container_width=True)
+        with cols[1]:
+            st.caption("Result")
+            if result and result.get("idx") == idx:
+                res = result["res"]
+                st.image(res["jpeg"], use_container_width=True)
+            else:
+                st.markdown("*Run a preview to see the result.*")
+
+        act_use, act_add, act_close = st.columns(3)
+        if result and result.get("idx") == idx:
+            res = result["res"]
+            if res["confidence"] == "low":
+                st.warning(
+                    "The engine is not confident about this cutout. "
+                    f"{res['note']} Check the edge before you use it, or keep the "
+                    "original photo."
+                )
+            else:
+                st.caption(res["note"])
+
+            with act_use:
+                if st.button("✅ Use this photo", use_container_width=True, key="studio_use"):
+                    ref = _store_result(res)
+                    imgs[idx] = ref
+                    if image_store.is_remote(result["source"]):
+                        p.setdefault("image_originals", {})[ref] = result["source"]
+                    p["images"] = imgs
+                    save_draft(p, did)
+                    st.session_state.pop("_studio_result", None)
+                    st.session_state.pop("_studio_target", None)
+                    st.rerun()
+            with act_add:
+                if st.button("➕ Add as new", use_container_width=True, key="studio_add_new"):
+                    ref = _store_result(res)
+                    p["images"] = imgs + [ref]
+                    if image_store.is_remote(result["source"]):
+                        p.setdefault("image_originals", {})[ref] = result["source"]
+                    save_draft(p, did)
+                    st.session_state.pop("_studio_result", None)
+                    st.session_state.pop("_studio_target", None)
+                    st.rerun()
+        with act_close:
+            if st.button("Close", use_container_width=True, key="studio_close"):
+                st.session_state.pop("_studio_result", None)
+                st.session_state.pop("_studio_target", None)
+                st.rerun()
+
+
+def _add_uploaded_photos(p: dict, did, files, mode: str) -> None:
+    imgs = list(p.get("images", []))
+    added, failed = 0, []
+    for f in files:
+        if len(imgs) >= 12:
+            failed.append(f"{f.name}: the listing already has 12 photos")
+            continue
+        try:
+            res = studio.process(f.getvalue(), mode=mode, shadow=True)
+            imgs.append(_store_result(res))
+            added += 1
+            if res["confidence"] == "low":
+                failed.append(f"{f.name}: added, but the cutout is not confident — check it")
+        except studio.StudioError as exc:
+            failed.append(f"{f.name}: {exc}")
+        except Exception as exc:
+            failed.append(f"{f.name}: could not process ({exc.__class__.__name__})")
+    p["images"] = imgs
+    save_draft(p, did)
+    st.session_state["_studio_report"] = {"added": added, "problems": failed}
+    st.rerun()
+
+
+def _clean_all_supplier_photos(p: dict, did) -> None:
+    imgs = list(p.get("images", []))
+    originals = dict(p.get("image_originals") or {})
+    done, problems = 0, []
+    progress = st.progress(0.0, text="Cleaning supplier photos…")
+    remote = [i for i, u in enumerate(imgs) if image_store.is_remote(u)]
+    for n, i in enumerate(remote, start=1):
+        url = imgs[i]
+        try:
+            raw = studio.fetch_url(url)
+            res = studio.process(raw, mode="white", shadow=True)
+            ref = _store_result(res)
+            imgs[i] = ref
+            originals[ref] = url
+            done += 1
+            if res["confidence"] == "low":
+                problems.append(f"#{i+1}: cutout not confident — check it or revert")
+        except studio.StudioError as exc:
+            problems.append(f"#{i+1}: {exc}")
+        except Exception as exc:
+            problems.append(f"#{i+1}: could not process ({exc.__class__.__name__})")
+        progress.progress(n / max(1, len(remote)), text=f"Cleaned {n} of {len(remote)}…")
+    progress.empty()
+    p["images"] = imgs
+    p["image_originals"] = originals
+    save_draft(p, did)
+    st.session_state["_studio_report"] = {"added": done, "problems": problems, "batch": True}
+    st.rerun()
+
+
+def _show_studio_report() -> None:
+    rep = st.session_state.pop("_studio_report", None)
+    if not rep:
+        return
+    if rep.get("batch"):
+        st.success(f"Cleaned {rep['added']} supplier photo(s).")
+    elif rep.get("added"):
+        st.success(f"Added {rep['added']} photo(s).")
+    for line in rep.get("problems", []):
+        st.warning(line)
+
+
 def _tab_editor():
     if not st.session_state.edit_product:
         st.info("No draft open. Go to Drafts and click ✏️ Edit.")
@@ -1307,21 +1491,60 @@ def _tab_editor():
     with col_r:
         st.markdown('<div class="sec-hdr"><span class="sec-hdr-icon">🖼️</span>'
                     f'Images ({len(p.get("images",[]))}/12)</div>', unsafe_allow_html=True)
+        _show_studio_report()
         imgs   = p.get("images", [])
         to_del = []
         for i in range(0, len(imgs), 3):
             row   = imgs[i:i+3]
             rcols = st.columns(3)
             for j, url in enumerate(row):
+                idx = i + j
                 with rcols[j]:
-                    try:    st.image(url, use_container_width=True)
-                    except: st.markdown("🖼️")
-                    if st.button("✕", key=f"rim_{i+j}", use_container_width=True):
-                        to_del.append(i+j)
-                    st.caption(f"#{i+j+1}")
+                    shown = image_store.display_src(url)
+                    if shown:
+                        st.image(shown, use_container_width=True)
+                    else:
+                        st.markdown("🖼️ *file missing*")
+                    b_studio, b_del = st.columns(2)
+                    with b_studio:
+                        if st.button("🪄", key=f"rim_studio_{idx}", use_container_width=True,
+                                     help="Cut out the product and place it on a clean background"):
+                            st.session_state["_studio_target"] = idx
+                            st.session_state.pop("_studio_result", None)
+                            st.rerun()
+                    with b_del:
+                        if st.button("✕", key=f"rim_{idx}", use_container_width=True):
+                            to_del.append(idx)
+                    tag = " · studio" if image_store.is_local(url) else ""
+                    st.caption(f"#{idx+1}{tag}")
         if to_del:
             p["images"] = [u for idx,u in enumerate(imgs) if idx not in to_del]
+            st.session_state.pop("_studio_target", None)
+            save_draft(p, did)
             st.rerun()
+
+        _render_photo_studio(p, did)
+
+        with st.expander("📷 Add a photo from camera or files"):
+            st.caption("Phone photos are cut out and placed on a clean background before they are added.")
+            new_files = st.file_uploader(
+                "Photos", type=["jpg", "jpeg", "png", "webp", "heic", "heif"],
+                accept_multiple_files=True, label_visibility="collapsed",
+                key="studio_upload",
+            )
+            add_mode = st.radio("Background", list(studio.MODES),
+                                format_func=lambda k: studio.MODES[k],
+                                horizontal=True, key="studio_add_mode")
+            if new_files and st.button("🪄 Process and add", type="primary",
+                                       use_container_width=True, key="studio_add_go"):
+                _add_uploaded_photos(p, did, new_files, add_mode)
+
+        if any(image_store.is_remote(u) for u in imgs):
+            if st.button("🪄 Clean up all supplier photos", use_container_width=True,
+                         key="studio_batch",
+                         help="Cut out and whiten every supplier photo on this listing. "
+                              "The original link is kept so any photo can be reverted."):
+                _clean_all_supplier_photos(p, did)
 
         with st.expander("➕ Add image URLs"):
             new_urls_input = st.text_area("One per line", height=70,
