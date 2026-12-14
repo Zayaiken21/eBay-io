@@ -63,6 +63,7 @@ ALLOWED_TYPES = ("image/jpeg", "image/png", "image/webp", "image/gif",
                  "image/tiff")
 
 FRAME_PX = 4                # border thickness sampled for the background
+BUSY_SPREAD = 6.0           # backdrop spread above this is busy: use outline method
 COLOR_THRESHOLD = 22.0      # LAB distance treated as "background-coloured"
 
 MODES = {
@@ -185,6 +186,67 @@ def _background_model(lab: np.ndarray) -> tuple[np.ndarray, float]:
     return model.astype(np.float32), spread
 
 
+def _crop_letterbox(rgb: np.ndarray) -> np.ndarray:
+    """
+    Remove black bands and viewer chrome around a photo.
+
+    Phone screenshots of photos carry a status bar, a counter overlay and
+    black letterbox bands. A row that is almost entirely near-black is chrome.
+    The photo is the longest run of rows that is not. The crop is applied only
+    when it is clearly the photo: if the run is short, the frame is left alone
+    rather than guessed at.
+    """
+    h = rgb.shape[0]
+    dark_frac = (rgb.max(axis=2) < 40).mean(axis=1)
+    keep = dark_frac < 0.8
+    best_start, best_len, start = 0, 0, None
+    for i in range(h + 1):
+        ok = i < h and keep[i]
+        if ok and start is None:
+            start = i
+        elif not ok and start is not None:
+            if i - start > best_len:
+                best_start, best_len = start, i - start
+            start = None
+    if best_len < 0.5 * h:
+        return rgb
+    best_end = best_start + best_len
+    if best_start == 0 and best_end == h:
+        return rgb
+    return rgb[best_start:best_end]
+
+
+def _segment_rect(rgb_small: np.ndarray) -> tuple:
+    """
+    Two-pass GrabCut from a central rectangle, for busy backdrops.
+
+    Colour seeding confuses a product with a similar-coloured surface. A
+    rectangle assumes the product is central, which is how product photos
+    are usually framed, and lets GrabCut find the boundary from edges. The
+    second pass refines the first, with a thin frame forced to background.
+    """
+    h, w = rgb_small.shape[:2]
+    mask = np.zeros((h, w), np.uint8)
+    bgd = np.zeros((1, 65), np.float64)
+    fgd = np.zeros((1, 65), np.float64)
+    rect = (int(w * 0.05), int(h * 0.05), int(w * 0.90), int(h * 0.90))
+    cv2.grabCut(rgb_small, mask, rect, bgd, fgd, 6, cv2.GC_INIT_WITH_RECT)
+
+    m2 = mask.copy()
+    m2[:max(1, int(h * 0.02)), :] = 0
+    m2[-max(1, int(h * 0.02)):, :] = 0
+    m2[:, :max(1, int(w * 0.02))] = 0
+    m2[:, -max(1, int(w * 0.02)):] = 0
+    m2 = np.where(m2 == cv2.GC_PR_FGD, cv2.GC_PR_FGD,
+                  np.where(m2 == cv2.GC_FGD, cv2.GC_FGD, cv2.GC_PR_BGD)).astype(np.uint8)
+    cv2.grabCut(rgb_small, m2, None, bgd, fgd, 6, cv2.GC_INIT_WITH_MASK)
+
+    fg = ((m2 == cv2.GC_FGD) | (m2 == cv2.GC_PR_FGD)).astype(np.uint8)
+    fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    fg = _largest_blob(fg)
+    return _fill_holes(fg), "Busy backdrop: subject found from its outline."
+
+
 def _largest_blob(mask: np.ndarray) -> np.ndarray:
     count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
     if count <= 1:
@@ -206,6 +268,9 @@ def _segment(rgb_small: np.ndarray) -> tuple[np.ndarray, str]:
     """Binary subject mask at mask resolution. Returns (mask, note)."""
     lab = cv2.cvtColor(rgb_small, cv2.COLOR_RGB2LAB).astype(np.float32)
     bg_model, spread = _background_model(lab)
+    if spread >= BUSY_SPREAD:
+        fg, note = _segment_rect(rgb_small)
+        return fg, note
     dist = np.linalg.norm(lab - bg_model, axis=2)
 
     h, w = dist.shape
@@ -231,9 +296,7 @@ def _segment(rgb_small: np.ndarray) -> tuple[np.ndarray, str]:
     fg = _largest_blob(fg)
     fg = _fill_holes(fg)
 
-    note = ("Plain backdrop." if spread < 6
-            else "Busy or textured backdrop — check the edge.")
-    return fg, note
+    return fg, "Plain backdrop."
 
 
 def cut_out(img: Image.Image) -> Cutout:
@@ -243,7 +306,7 @@ def cut_out(img: Image.Image) -> Cutout:
             "to requirements.txt and redeploy."
         )
 
-    rgb = np.asarray(img, dtype=np.uint8)
+    rgb = _crop_letterbox(np.asarray(img, dtype=np.uint8))
     h, w = rgb.shape[:2]
 
     scale = MASK_LONG_SIDE / max(h, w)
@@ -275,8 +338,11 @@ def cut_out(img: Image.Image) -> Cutout:
     if touches >= 4:
         confidence = "low"
         reasons.append("the subject runs off every edge of the photo")
-    if "check" in note:
-        reasons.append(note)
+    if "Busy" in note:
+        # Busy backdrops are segmented by outline, which is less certain than
+        # the colour method. Never present these as clean.
+        confidence = "low"
+        reasons.append("the backdrop is busy, so the edge needs checking")
 
     return Cutout(
         rgb=rgb,
